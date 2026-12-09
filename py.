@@ -1,0 +1,283 @@
+
+import os
+import re
+import asyncio
+import discord
+from discord.ext import commands
+from discord import app_commands
+from dotenv import load_dotenv
+import spotipy
+from spotipy.oauth2 import SpotifyClientCredentials
+import yt_dlp
+
+load_dotenv()
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+
+spotify = spotipy.Spotify(
+    auth_manager=SpotifyClientCredentials(
+        client_id=os.getenv("SPOTIFY_CLIENT_ID"),
+        client_secret=os.getenv("SPOTIFY_CLIENT_SECRET")
+    )
+)
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+queues = {}
+players = {}
+
+YDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "quiet": True,
+    "noplaylist": True
+}
+
+FFMPEG_OPTIONS = {
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn"
+}
+
+
+def get_spotify_track(url):
+    match = re.search(r"track/([a-zA-Z0-9]+)", url)
+    if not match:
+        return url
+
+    track = spotify.track(match.group(1))
+    return track["name"] + " " + track["artists"][0]["name"]
+
+
+def get_playlist(url):
+    match = re.search(r"playlist/([a-zA-Z0-9]+)", url)
+    if not match:
+        return []
+
+    results = spotify.playlist_items(match.group(1))
+    songs = []
+
+    while results:
+        for item in results["items"]:
+            track = item.get("track")
+            if track and track.get("name"):
+                artist = track["artists"][0]["name"]
+                songs.append(track["name"] + " " + artist)
+
+        if results["next"]:
+            results = spotify.next(results)
+        else:
+            break
+
+    return songs[:50]
+
+
+async def search_song(query):
+    def search():
+        with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+            data = ydl.extract_info(
+                "ytsearch1:" + query,
+                download=False
+            )
+            entries = data.get("entries", [])
+            return entries[0] if entries else None
+
+    return await asyncio.to_thread(search)
+
+
+async def play_next(guild_id):
+    voice = players.get(guild_id)
+
+    if not voice or not voice.is_connected():
+        return
+
+    queue = queues.get(guild_id, [])
+
+    if not queue:
+        return
+
+    title, url = queue.pop(0)
+    source = discord.FFmpegPCMAudio(url, **FFMPEG_OPTIONS)
+
+    def finished(error):
+        future = asyncio.run_coroutine_threadsafe(
+            play_next(guild_id),
+            bot.loop
+        )
+
+    voice.play(source, after=finished)
+
+
+async def add_song(guild_id, title, url):
+    queues.setdefault(guild_id, []).append((title, url))
+
+    voice = players.get(guild_id)
+
+    if voice and not voice.is_playing() and not voice.is_paused():
+        await play_next(guild_id)
+
+
+async def join_voice(interaction):
+    if not interaction.user.voice:
+        raise ValueError("Join a voice channel first.")
+
+    channel = interaction.user.voice.channel
+    voice = interaction.guild.voice_client
+
+    if voice is None:
+        voice = await channel.connect()
+    elif voice.channel != channel:
+        await voice.move_to(channel)
+
+    players[interaction.guild_id] = voice
+    return voice
+
+
+@bot.event
+async def on_ready():
+    await bot.tree.sync()
+    print("Music bot is online!")
+
+
+@bot.tree.command(name="play", description="Play a song")
+async def play(interaction: discord.Interaction, query: str):
+    await interaction.response.defer()
+
+    try:
+        await join_voice(interaction)
+
+        if "spotify.com/track/" in query:
+            query = await asyncio.to_thread(get_spotify_track, query)
+
+        result = await search_song(query)
+
+        if not result:
+            await interaction.followup.send("Song not found.")
+            return
+
+        await add_song(
+            interaction.guild_id,
+            result.get("title", query),
+            result["url"]
+        )
+
+        await interaction.followup.send(
+            "Added to queue: " + result.get("title", query)
+        )
+
+    except Exception as error:
+        await interaction.followup.send("Error: " + str(error))
+
+
+@bot.tree.command(name="playlist", description="Play a Spotify playlist")
+async def playlist(interaction: discord.Interaction, url: str):
+    await interaction.response.defer()
+
+    try:
+        await join_voice(interaction)
+
+        songs = await asyncio.to_thread(get_playlist, url)
+
+        if not songs:
+            await interaction.followup.send(
+                "Could not find the Spotify playlist."
+            )
+            return
+
+        added = 0
+
+        for song in songs:
+            result = await search_song(song)
+
+            if result:
+                await add_song(
+                    interaction.guild_id,
+                    result.get("title", song),
+                    result["url"]
+                )
+                added += 1
+
+        await interaction.followup.send(
+            f"Added {added} songs to the queue!"
+        )
+
+    except Exception as error:
+        await interaction.followup.send("Error: " + str(error))
+
+
+@bot.tree.command(name="pause", description="Pause music")
+async def pause(interaction: discord.Interaction):
+    voice = players.get(interaction.guild_id)
+
+    if voice and voice.is_playing():
+        voice.pause()
+        await interaction.response.send_message("Paused!")
+    else:
+        await interaction.response.send_message("Nothing is playing.")
+
+
+@bot.tree.command(name="resume", description="Resume music")
+async def resume(interaction: discord.Interaction):
+    voice = players.get(interaction.guild_id)
+
+    if voice and voice.is_paused():
+        voice.resume()
+        await interaction.response.send_message("Resumed!")
+    else:
+        await interaction.response.send_message("Nothing is paused.")
+
+
+@bot.tree.command(name="skip", description="Skip current song")
+async def skip(interaction: discord.Interaction):
+    voice = players.get(interaction.guild_id)
+
+    if voice and voice.is_playing():
+        voice.stop()
+        await interaction.response.send_message("Skipped!")
+    else:
+        await interaction.response.send_message("Nothing is playing.")
+
+
+@bot.tree.command(name="stop", description="Stop music")
+async def stop(interaction: discord.Interaction):
+    voice = players.get(interaction.guild_id)
+
+    if voice:
+        voice.stop()
+        queues[interaction.guild_id] = []
+
+    await interaction.response.send_message("Music stopped!")
+
+
+@bot.tree.command(name="queue", description="Show music queue")
+async def queue(interaction: discord.Interaction):
+    songs = queues.get(interaction.guild_id, [])
+
+    if not songs:
+        await interaction.response.send_message("Queue is empty.")
+        return
+
+    message = "\n".join(
+        f"{i+1}. {song[0]}"
+        for i, song in enumerate(songs[:20])
+    )
+
+    await interaction.response.send_message(message)
+
+
+@bot.tree.command(name="leave", description="Leave voice channel")
+async def leave(interaction: discord.Interaction):
+    voice = players.get(interaction.guild_id)
+
+    if voice:
+        queues[interaction.guild_id] = []
+        await voice.disconnect()
+        players.pop(interaction.guild_id, None)
+        await interaction.response.send_message("Bye!")
+    else:
+        await interaction.response.send_message("I'm not connected.")
+
+
+if not TOKEN:
+    raise ValueError("Missing DISCORD_TOKEN")
+
+bot.run(TOKEN)
